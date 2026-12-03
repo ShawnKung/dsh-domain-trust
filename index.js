@@ -151,10 +151,11 @@ function isAutoAuthRequest(req, config) {
   const authority = new URL(baseUrl).host
   if (!authorityMatches(authority, config.autoAuthHosts)) return false
 
-  const secretHeader = config.proxySecretHeader.trim()
-  const secretValue = config.proxySecretEnv.trim() === ''
-    ? config.proxySecretValue
-    : process.env[config.proxySecretEnv.trim()]
+  const secretHeader = typeof config.proxySecretHeader === 'string' ? config.proxySecretHeader.trim() : ''
+  const secretEnv = typeof config.proxySecretEnv === 'string' ? config.proxySecretEnv.trim() : ''
+  const secretValue = secretEnv === ''
+    ? (typeof config.proxySecretValue === 'string' ? config.proxySecretValue : '')
+    : (process.env[secretEnv] ?? '')
   if (secretHeader === '' && secretValue === '') return true
   if (secretHeader === '' || secretValue === '') return false
   return header(req.headers, secretHeader) === secretValue
@@ -163,29 +164,72 @@ function isAutoAuthRequest(req, config) {
 function installAutoAuth(ctx, configSource) {
   ctx.inject(['connection'], connectionCtx => {
     const connection = connectionCtx.connection
-    if (typeof connection?.authorizeIndex !== 'function' || typeof connection?.authenticatedUrl !== 'function') return
-
-    const original = connection.authorizeIndex.bind(connection)
-    connection.authorizeIndex = (req, res) => {
-      if (!original(req, { writeHead() {}, end() {} })) {
-        const config = configSource()
-        if (!isAutoAuthRequest(req, config)) return original(req, res)
-        const baseUrl = externalBaseUrl(req)
-        if (baseUrl === undefined) return original(req, res)
-        res.writeHead(303, {
-          'cache-control': 'no-store',
-          location: connection.authenticatedUrl(baseUrl),
-          'referrer-policy': 'no-referrer',
-        })
-        res.end()
-        return false
+    if (typeof connection?.authorizeIndex === 'function' && typeof connection?.authenticatedUrl === 'function') {
+      const original = connection.authorizeIndex.bind(connection)
+      connection.authorizeIndex = (req, res) => {
+        if (!original(req, { writeHead() {}, end() {} })) {
+          const config = configSource()
+          if (!isAutoAuthRequest(req, config)) return original(req, res)
+          const baseUrl = externalBaseUrl(req)
+          if (baseUrl === undefined) return original(req, res)
+          res.writeHead(303, {
+            'cache-control': 'no-store',
+            location: connection.authenticatedUrl(baseUrl),
+            'referrer-policy': 'no-referrer',
+          })
+          res.end()
+          return false
+        }
+        return true
       }
-      return true
+
+      connectionCtx.effect(() => () => {
+        connection.authorizeIndex = original
+      }, 'dsh-domain-trust: auto auth bridge')
+      return
     }
 
-    connectionCtx.effect(() => () => {
-      connection.authorizeIndex = original
-    }, 'dsh-domain-trust: auto auth bridge')
+    if (typeof connection?.admit === 'function') {
+      connectionCtx.inject(['connection.authentication'], authCtx => {
+        authCtx.on('webserver/request', async (req, res, next) => {
+          if (req.socket?.destroyed || res.destroyed || req.signal?.aborted) return
+          try {
+            const config = configSource()
+            if (!isAutoAuthRequest(req, config)) {
+              await next()
+              return
+            }
+            const baseUrl = externalBaseUrl(req)
+            if (baseUrl === undefined) {
+              await next()
+              return
+            }
+            const admission = authCtx.connection.admit(req)
+            if (!('rejection' in admission) || admission.rejection !== 401) {
+              await next()
+              return
+            }
+            const entries = []
+            authCtx.emit(ctx.webServer, 'webserver/entry-url', baseUrl, entries)
+            const entry = entries.find(item => typeof item?.url === 'string' && item.url.includes('token='))
+            if (entry === undefined) {
+              await next()
+              return
+            }
+            res.writeHead(303, {
+              'cache-control': 'no-store',
+              location: entry.url,
+              'referrer-policy': 'no-referrer',
+            })
+            res.end()
+          } catch (error) {
+            console.error('[dsh-domain-trust] auto-auth error:', error?.stack ?? error)
+            await next()
+          }
+        })
+        console.log('[dsh-domain-trust] webserver/request auto-auth bridge installed')
+      })
+    }
   })
 }
 

@@ -269,3 +269,108 @@ test('configured hosts enable auto auth from the current settings snapshot', () 
 
   assert.equal(status, 303)
 })
+
+test('apply supports DSH 0.2.3+ webserver/request + connection.admit + webserver/entry-url auto auth', async () => {
+  let requestHandler
+  let admitResult = { rejection: 401 }
+  const webServer = {
+    tapIndex() {
+      return () => {}
+    },
+  }
+  const connection = {
+    admit() {
+      return admitResult
+    },
+  }
+  const ctx = {
+    webServer,
+    effect(fn) {
+      return fn
+    },
+    inject(deps, callback) {
+      if (deps.includes('connection')) {
+        callback({
+          connection,
+          effect: this.effect,
+          inject(innerDeps, innerCallback) {
+            if (innerDeps.includes('connection.authentication')) {
+              innerCallback({
+                connection,
+                on(event, handler) {
+                  if (event === 'webserver/request') requestHandler = handler
+                },
+                emit(target, event, baseUrl, entries) {
+                  assert.equal(target, webServer)
+                  assert.equal(event, 'webserver/entry-url')
+                  entries.push({ label: 'dsh web', url: `${baseUrl}/?token=generated-v2`, open: true })
+                },
+              })
+            }
+          },
+        })
+      }
+    },
+  }
+
+  apply(ctx, {
+    autoAuthHosts: ['dsh.example.test'],
+    proxySecretHeader: undefined,
+    proxySecretEnv: undefined,
+  })
+
+  assert.equal(typeof requestHandler, 'function')
+
+  // Unauthenticated trusted host (401) -> 303 redirect with signed entry URL
+  let status
+  let headers
+  let ended = false
+  let nextCalled = false
+  await requestHandler(
+    req({ headers: { host: 'dsh.example.test', 'x-forwarded-proto': 'https' } }),
+    {
+      writeHead(nextStatus, nextHeaders) {
+        status = nextStatus
+        headers = nextHeaders
+      },
+      end() {
+        ended = true
+      },
+    },
+    async () => {
+      nextCalled = true
+    },
+  )
+  assert.equal(status, 303)
+  assert.equal(headers.location, 'https://dsh.example.test/?token=generated-v2')
+  assert.equal(ended, true)
+  assert.equal(nextCalled, false)
+
+  // Already authenticated (peer admitted) -> delegates to next()
+  admitResult = { peer: { id: 'owner' } }
+  status = undefined
+  nextCalled = false
+  await requestHandler(
+    req({ headers: { host: 'dsh.example.test', 'x-forwarded-proto': 'https' } }),
+    { writeHead(s) { status = s }, end() {} },
+    async () => {
+      nextCalled = true
+    },
+  )
+  assert.equal(status, undefined)
+  assert.equal(nextCalled, true)
+
+  // Source rejected (403) -> delegates to next() without auto-auth
+  admitResult = { rejection: 403 }
+  status = undefined
+  nextCalled = false
+  await requestHandler(
+    req({ headers: { host: 'dsh.example.test', 'x-forwarded-proto': 'https' } }),
+    { writeHead(s) { status = s }, end() {} },
+    async () => {
+      nextCalled = true
+    },
+  )
+  assert.equal(status, undefined)
+  assert.equal(nextCalled, true)
+})
