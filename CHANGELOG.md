@@ -2,6 +2,13 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/) 和 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.1.8] - 2026-12-04
+
+### 修复
+
+- 适配 DSH 0.2.3 的认证接口，恢复可信 Host 的自动认证，同时兼容旧版 DSH。
+- 兼容不完整的代理 secret 配置，避免读取设置时抛出异常。
+
 ## [0.1.7] - 2026-11-15
 
 ### 修复
